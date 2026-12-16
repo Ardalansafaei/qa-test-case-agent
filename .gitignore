@@ -1,0 +1,8 @@
+.env
+.tmp/
+wiki-ro/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
