@@ -49,6 +49,19 @@ def parse_issue_cell(raw: str) -> str:
     return raw
 
 
+def parse_ref_cell(raw: str) -> tuple[str, str]:
+    """Return (label, url) from a sheet reference cell."""
+    raw = (raw or "").strip()
+    m = re.match(r'^=HYPERLINK\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*\)$', raw, re.IGNORECASE)
+    if m:
+        url, label = m.group(1).strip(), m.group(2).strip()
+        return (label or url, url)
+    url_m = re.search(r"https?://[^\s<>\"']+", raw)
+    if url_m:
+        return (raw, url_m.group(0))
+    return (raw, "")
+
+
 def format_issue_for_sheet(raw: str) -> str:
     raw = (raw or "").strip()
     if not raw:
@@ -58,6 +71,16 @@ def format_issue_for_sheet(raw: str) -> str:
         label = f"#{m.group(1)}" if m else "لینک ایشو"
         safe_url = raw.replace('"', "%22")
         return f'=HYPERLINK("{safe_url}", "{label}")'
+    return raw
+
+
+def format_ref_for_sheet(raw: str) -> str:
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://")):
+        safe_url = raw.replace('"', "%22")
+        return f'=HYPERLINK("{safe_url}", "{safe_url}")'
     return raw
 
 
@@ -72,6 +95,22 @@ def run_gsheets(args: list[str]) -> tuple[int, str, str]:
         timeout=30,
     )
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def _gsheets_batch(sheet_id: str, payload: list[dict], error_msg: str) -> None:
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", encoding="utf-8", delete=False
+        ) as f:
+            json.dump(payload, f, ensure_ascii=False)
+            tmp_path = f.name
+        code, out, err = run_gsheets(["mutate", "batch", sheet_id, "-f", tmp_path])
+        if code != 0:
+            raise RuntimeError(err.strip() or out.strip() or error_msg)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 def load_sheet(sheet_id: str) -> dict:
@@ -98,6 +137,16 @@ def load_sheet(sheet_id: str) -> dict:
         except json.JSONDecodeError:
             pass
 
+    tester = ""
+    code_tr, out_tr, _ = run_gsheets(["readonly", "read", sheet_id, "Dashboard!B10", "--json"])
+    if code_tr == 0 and out_tr.strip():
+        try:
+            tr_rows = json.loads(out_tr)
+            if tr_rows and tr_rows[0]:
+                tester = str(tr_rows[0][0] or "").strip()
+        except json.JSONDecodeError:
+            pass
+
     code, out, err = run_gsheets(
         ["readonly", "read", sheet_id, "'Test Cases'!A1:Q500", "--value-render-option", "FORMULA", "--json"]
     )
@@ -113,6 +162,7 @@ def load_sheet(sheet_id: str) -> dict:
         tc_id = cell(1).strip()
         if not tc_id and not cell(10).strip():
             continue
+        ref_label, ref_url = parse_ref_cell(cell(7))
         cases.append(
             {
                 "row": idx,
@@ -120,14 +170,30 @@ def load_sheet(sheet_id: str) -> dict:
                 "id": tc_id,
                 "title": cell(5),
                 "priority": cell(6),
+                "refLabel": ref_label,
+                "refUrl": ref_url,
                 "steps": cell(10),
                 "expected": cell(11),
                 "status": cell(12) or "Not Run",
                 "actual": cell(13),
                 "defectId": parse_issue_cell(cell(14)),
+                "notes": cell(16),
             }
         )
-    return {"sheetId": sheet_id, "title": title, "userStoryUrl": user_story_url, "cases": cases}
+    return {"sheetId": sheet_id, "title": title, "userStoryUrl": user_story_url, "tester": tester, "cases": cases}
+
+
+def set_tester(sheet_id: str, tester: str) -> None:
+    if not sheet_id:
+        raise ValueError("شناسه شیت مشخص نیست")
+    payload = [
+        {
+            "op": "write",
+            "range": "Dashboard!A10:B10",
+            "data": [["تست‌گیرنده (QA Tester)", tester.strip()]],
+        }
+    ]
+    _gsheets_batch(sheet_id, payload, "Failed to save tester to Google Sheet")
 
 
 def update_case(sheet_id: str, row: int, status: str, actual: str, defect_id: str) -> None:
@@ -141,19 +207,86 @@ def update_case(sheet_id: str, row: int, status: str, actual: str, defect_id: st
             "data": [[status, actual, sheet_defect]],
         }
     ]
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8", delete=False
-        ) as f:
-            json.dump(payload, f, ensure_ascii=False)
-            tmp_path = f.name
-        code, out, err = run_gsheets(["mutate", "batch", sheet_id, "-f", tmp_path])
-        if code != 0:
-            raise RuntimeError(err.strip() or out.strip() or "Failed to update Google Sheet")
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+    _gsheets_batch(sheet_id, payload, "Failed to update Google Sheet")
+
+
+def add_case(sheet_id: str, data: dict) -> dict:
+    if not sheet_id:
+        raise ValueError("شناسه شیت مشخص نیست")
+    title = str(data.get("title", "")).strip()
+    steps = str(data.get("steps", "")).strip()
+    expected = str(data.get("expected", "")).strip()
+    if not title or not steps or not expected:
+        raise ValueError("عنوان، مراحل اجرا و نتیجه مورد انتظار الزامی است")
+
+    priority = str(data.get("priority", "Medium")).strip() or "Medium"
+    scenario_id = str(data.get("scenarioId", "TS_MANUAL")).strip() or "TS_MANUAL"
+    custom_id = str(data.get("id", "")).strip()
+    ref_raw = str(data.get("ref", "")).strip()
+
+    code, out, err = run_gsheets(["readonly", "read", sheet_id, "'Test Cases'!A1:K500", "--json"])
+    if code != 0:
+        raise RuntimeError(err.strip() or out.strip() or "Failed to read Google Sheet")
+    rows = json.loads(out) if out.strip() else []
+
+    last_non_empty = 1
+    max_manual_num = 0
+    for idx, row in enumerate(rows[1:], start=2):
+        has_content = any(str(c).strip() for c in row if c is not None)
+        if has_content:
+            last_non_empty = idx
+        tc_val = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
+        m = re.match(r"^TC_MANUAL_(\d+)$", tc_val, re.IGNORECASE)
+        if m:
+            max_manual_num = max(max_manual_num, int(m.group(1)))
+
+    next_row = max(2, last_non_empty + 1)
+    tc_id = custom_id or f"TC_MANUAL_{max_manual_num + 1:03d}"
+    sheet_ref = format_ref_for_sheet(ref_raw)
+
+    row_values = [
+        scenario_id,
+        tc_id,
+        "دستی (Manual)",
+        "UI / Manual",
+        "Manual",
+        title,
+        priority,
+        sheet_ref,
+        "",
+        "",
+        steps,
+        expected,
+        "Not Run",
+        "",
+        "",
+        "Staging",
+        "",
+    ]
+    payload = [
+        {
+            "op": "write",
+            "range": f"'Test Cases'!A{next_row}:Q{next_row}",
+            "data": [row_values],
+        }
+    ]
+    _gsheets_batch(sheet_id, payload, "Failed to add test case to Google Sheet")
+    ref_label, ref_url = parse_ref_cell(sheet_ref)
+    return {
+        "row": next_row,
+        "scenarioId": scenario_id,
+        "id": tc_id,
+        "title": title,
+        "priority": priority,
+        "refLabel": ref_label,
+        "refUrl": ref_url,
+        "steps": steps,
+        "expected": expected,
+        "status": "Not Run",
+        "actual": "",
+        "defectId": "",
+        "notes": "",
+    }
 
 
 def reset_all_cases(sheet_id: str, total_rows: int) -> None:
@@ -168,19 +301,7 @@ def reset_all_cases(sheet_id: str, total_rows: int) -> None:
             "data": data,
         }
     ]
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8", delete=False
-        ) as f:
-            json.dump(payload, f, ensure_ascii=False)
-            tmp_path = f.name
-        code, out, err = run_gsheets(["mutate", "batch", sheet_id, "-f", tmp_path])
-        if code != 0:
-            raise RuntimeError(err.strip() or out.strip() or "Failed to reset Google Sheet")
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+    _gsheets_batch(sheet_id, payload, "Failed to reset Google Sheet")
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -352,11 +473,121 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .tc-prio {
     margin-right: auto;
     font-size: 11px;
+    font-weight: 700;
     color: var(--muted);
-    padding: 2px 7px;
+    padding: 2px 9px;
     border: 1px solid var(--border);
+    border-radius: 999px;
+  }
+  .tc-prio.prio-critical { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }
+  .tc-prio.prio-high { background: rgba(249, 115, 22, 0.18); border-color: rgba(249, 115, 22, 0.55); color: #fdba74; }
+  .tc-prio.prio-medium { background: rgba(234, 179, 8, 0.16); border-color: rgba(234, 179, 8, 0.5); color: #fde047; }
+  .tc-prio.prio-low { background: rgba(56, 189, 248, 0.15); border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; }
+
+  .tc-refs {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    background: rgba(15, 23, 42, 0.45);
+    border: 1px solid rgba(51, 65, 85, 0.7);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  .tc-refs-label { color: var(--muted); font-weight: 700; font-size: 11px; }
+  .ref-link {
+    color: var(--accent);
+    text-decoration: none;
+    direction: ltr;
+    unicode-bidi: embed;
+    word-break: break-all;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    padding: 2px 8px;
     border-radius: 6px;
   }
+  .ref-link:hover { background: rgba(56, 189, 248, 0.18); text-decoration: underline; }
+  .inline-link { color: var(--accent); text-decoration: underline; word-break: break-all; }
+
+  .btn-retry {
+    display: none;
+    background: rgba(239, 68, 68, 0.2);
+    border-color: var(--fail);
+    color: #fecaca;
+    animation: pulseBorder 1.8s infinite;
+  }
+  .btn-retry:hover { background: rgba(239, 68, 68, 0.35); }
+  @keyframes pulseBorder {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.35); }
+    50% { box-shadow: 0 0 0 4px rgba(239, 68, 68, 0); }
+  }
+
+  .tester-select {
+    min-width: 175px;
+    font-weight: 600;
+  }
+
+  .modal-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(2, 6, 23, 0.75);
+    backdrop-filter: blur(4px);
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 100%;
+    max-width: 620px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 700;
+    font-size: 15px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+  }
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .form-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+  .form-field.full { grid-column: 1 / -1; }
+  .form-field label { color: var(--muted); font-weight: 600; }
+  .form-field textarea {
+    width: 100%;
+    min-height: 76px;
+    resize: vertical;
+    background: rgba(15, 23, 42, 0.65);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: inherit;
+    font-size: 13px;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .modal-err { color: #fca5a5; font-size: 12px; min-height: 16px; }
 
   .col-label {
     font-size: 11px;
@@ -455,7 +686,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .issue-badge:hover { background: rgba(239, 68, 68, 0.28); }
   .row-sync { font-size: 11px; color: var(--muted); min-height: 16px; }
   .row-sync.ok { color: var(--pass); }
-  .row-sync.err { color: var(--fail); }
+  .row-sync.err {
+    color: #fecaca;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-weight: 600;
+  }
 
   #printReport { display: none; }
 
@@ -504,9 +742,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span id="sheetTitle" class="sheet-title">در حال بارگذاری...</span>
       </div>
       <div class="controls">
+        <select id="testerSelect" class="tester-select" onchange="onTesterChange()" title="انتخاب تست‌گیرنده">
+          <option value="">-- تست‌گیرنده --</option>
+          <option value="پارسا ممتازی نژاد">پارسا ممتازی نژاد</option>
+          <option value="علیرضا صادقی">علیرضا صادقی</option>
+          <option value="اردلان اسدزاده">اردلان اسدزاده</option>
+        </select>
         <input id="sheetInput" class="sheet-input" type="text" placeholder="لینک یا ID فایل Google Sheet" />
         <button class="btn btn-primary" onclick="loadFromInput()">بارگذاری شیت</button>
         <input id="searchInput" type="text" placeholder="جستجو در مراحل / شناسه..." oninput="render()" />
+        <button class="btn" style="border-color:rgba(56,189,248,0.5);color:#7dd3fc;" onclick="openAddModal()">➕ افزودن تست‌کیس دستی</button>
+        <button id="retryAllBtn" class="btn btn-retry" onclick="retryFailed()">🔄 تلاش مجدد ارسال (0)</button>
         <button class="btn" onclick="exportPdf()">📄 خروجی PDF</button>
         <button class="btn" style="border-color:rgba(239,68,68,0.5);color:#fca5a5;" onclick="resetAll()">🔄 ریست کل تست‌ها</button>
         <a id="openUserStoryLink" class="btn" target="_blank" rel="noopener" style="display:none;">📖 یوزر استوری ↗</a>
@@ -526,10 +772,113 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <main id="list" class="container"></main>
   <section id="printReport"></section>
 
+  <div id="addModal" class="modal-backdrop" onclick="if(event.target===this)closeAddModal()">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span>➕ افزودن تست‌کیس دستی</span>
+        <button class="btn" style="padding:3px 9px;" onclick="closeAddModal()">✕</button>
+      </div>
+      <div class="form-grid">
+        <div class="form-field full">
+          <label>عنوان تست‌کیس *</label>
+          <input id="addTitle" type="text" placeholder="مثلاً: بررسی نمایش خطا هنگام ارسال فرم خالی" />
+        </div>
+        <div class="form-field">
+          <label>اولویت</label>
+          <select id="addPriority">
+            <option value="Critical">Critical</option>
+            <option value="High">High</option>
+            <option value="Medium" selected>Medium</option>
+            <option value="Low">Low</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>شناسه سناریو (اختیاری)</label>
+          <input id="addScenario" type="text" placeholder="TS_MANUAL" />
+        </div>
+        <div class="form-field full">
+          <label>لینک مرجع / تصویر سند (اختیاری)</label>
+          <input id="addRef" type="text" style="direction:ltr;text-align:left;" placeholder="https://..." />
+        </div>
+        <div class="form-field full">
+          <label>مراحل اجرا (Test Steps) *</label>
+          <textarea id="addSteps" placeholder="1. ...&#10;2. ..."></textarea>
+        </div>
+        <div class="form-field full">
+          <label>نتیجه مورد انتظار (Expected Result) *</label>
+          <textarea id="addExpected" placeholder="1. ..."></textarea>
+        </div>
+      </div>
+      <div id="addModalErr" class="modal-err"></div>
+      <div class="modal-actions">
+        <button class="btn" onclick="closeAddModal()">انصراف</button>
+        <button id="addSubmitBtn" class="btn btn-primary" onclick="submitManualCase()">ثبت در شیت</button>
+      </div>
+    </div>
+  </div>
+
 <script>
   let currentSheetId = new URLSearchParams(location.search).get("id") || "";
   let allCases = [];
   let activeFilter = "ALL";
+  const failedRows = new Map();
+  let testerSaveFailed = false;
+
+  function testerStorageKey() {
+    return "qa_tester_" + (currentSheetId || "default");
+  }
+
+  function restoreTester(sheetTester) {
+    const sel = document.getElementById("testerSelect");
+    const val = sheetTester || localStorage.getItem(testerStorageKey()) || localStorage.getItem("qa_tester_last") || "";
+    sel.value = val;
+    if (sheetTester) {
+      localStorage.setItem(testerStorageKey(), sheetTester);
+      localStorage.setItem("qa_tester_last", sheetTester);
+    }
+  }
+
+  async function saveTester(val) {
+    if (!currentSheetId) return true;
+    setGlobalSync("در حال ثبت تست‌گیرنده در شیت...");
+    try {
+      const res = await fetch("/api/set-tester", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sheetId: currentSheetId, tester: val }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "خطا در ثبت تست‌گیرنده");
+      testerSaveFailed = false;
+      updateRetryBar();
+      setGlobalSync(val ? `تست‌گیرنده (${val}) در شیت ثبت شد ✓` : "تست‌گیرنده در شیت پاک شد ✓", "ok");
+      return true;
+    } catch (e) {
+      testerSaveFailed = true;
+      updateRetryBar();
+      setGlobalSync("خطا در ثبت تست‌گیرنده روی شیت: " + e.message, "err");
+      return false;
+    }
+  }
+
+  function onTesterChange() {
+    const val = document.getElementById("testerSelect").value;
+    localStorage.setItem(testerStorageKey(), val);
+    localStorage.setItem("qa_tester_last", val);
+    saveTester(val);
+  }
+
+  function updateRetryBar() {
+    const btn = document.getElementById("retryAllBtn");
+    if (!btn) return;
+    const totalFailed = failedRows.size + (testerSaveFailed ? 1 : 0);
+    if (totalFailed > 0) {
+      btn.style.display = "inline-block";
+      btn.textContent = `🔄 تلاش مجدد ارسال (${totalFailed})`;
+    } else {
+      btn.style.display = "none";
+    }
+  }
 
   function extractId(val) {
     const m = (val || "").match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
@@ -559,6 +908,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (!res.ok) throw new Error(data.error || "خطا در خواندن شیت");
       currentSheetId = data.sheetId;
       allCases = data.cases || [];
+      failedRows.clear();
+      testerSaveFailed = false;
+      updateRetryBar();
+      restoreTester(data.tester || "");
       document.getElementById("sheetTitle").textContent = data.title || currentSheetId;
       document.getElementById("sheetInput").value = currentSheetId;
       document.getElementById("openSheetLink").href = `https://docs.google.com/spreadsheets/d/${currentSheetId}/edit`;
@@ -601,6 +954,44 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }[m]));
   }
 
+  function prioClass(p) {
+    const v = (p || "").trim().toLowerCase();
+    if (v === "critical" || v === "بحرانی") return "prio-critical";
+    if (v === "high" || v === "بالا") return "prio-high";
+    if (v === "medium" || v === "متوسط") return "prio-medium";
+    if (v === "low" || v === "پایین") return "prio-low";
+    return "";
+  }
+
+  function linkify(s) {
+    const escaped = esc(s);
+    return escaped.replace(/https?:\/\/[^\s&lt;&gt;&quot;&#39;]+/g, url => {
+      return `<a class="inline-link" href="${url}" target="_blank" rel="noopener">${url}</a>`;
+    });
+  }
+
+  function isImageUrl(url) {
+    return /\.(png|jpe?g|gif|webp|svg|bmp)(\?.*)?$/i.test(url) || /\/uploads\//i.test(url);
+  }
+
+  function collectCaseLinks(c) {
+    const urls = [];
+    const seen = new Set();
+    const addUrl = u => {
+      const clean = (u || "").trim().replace(/[),.;]+$/, "");
+      if (clean && /^https?:\/\//i.test(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        urls.push(clean);
+      }
+    };
+    if (c.refUrl) addUrl(c.refUrl);
+    for (const field of [c.refLabel, c.steps, c.expected, c.notes]) {
+      const matches = (field || "").match(/https?:\/\/[^\s<>"']+/g) || [];
+      matches.forEach(addUrl);
+    }
+    return urls;
+  }
+
   function parseIssueInfo(raw) {
     const val = (raw || "").trim();
     if (!val) return { url: "", label: "" };
@@ -628,20 +1019,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     list.innerHTML = filtered.map(c => {
       const cls = c.status === "Pass" ? "is-pass" : c.status === "Fail" ? "is-fail" : c.status === "Blocked" ? "is-blocked" : "";
+      const pCls = prioClass(c.priority);
+      const links = collectCaseLinks(c);
+      const refsHtml = links.length ? `
+        <div class="tc-refs">
+          <span class="tc-refs-label">🔗 لینک مرجع / تصویر:</span>
+          ${links.map(u => `<a class="ref-link" href="${esc(u)}" target="_blank" rel="noopener">${isImageUrl(u) ? "🖼️ " : ""}${esc(u)}</a>`).join("")}
+        </div>` : "";
+      const syncCls = c._syncState ? ` ${c._syncState}` : "";
+      const syncMsg = c._syncMsg || "";
       return `
       <section class="tc-card ${cls}" id="card-${c.row}">
         <div class="tc-header">
           <span class="tc-id">${esc(c.id)}</span>
           <span class="tc-title">${esc(c.title)}</span>
-          <span class="tc-prio">${esc(c.priority)}</span>
+          <span class="tc-prio ${pCls}">${esc(c.priority || "Medium")}</span>
         </div>
+        ${refsHtml}
         <div>
           <div class="col-label">مراحل اجرا (Test Steps)</div>
-          <div class="pre-text">${esc(c.steps)}</div>
+          <div class="pre-text">${linkify(c.steps)}</div>
         </div>
         <div>
           <div class="col-label">نتیجه مورد انتظار (Expected Result)</div>
-          <div class="pre-text">${esc(c.expected)}</div>
+          <div class="pre-text">${linkify(c.expected)}</div>
         </div>
         <div class="result-box">
           <div class="col-label">نتیجه (ثبت آنی در شیت)</div>
@@ -669,7 +1070,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 : `<span class="issue-badge">${esc(info.label)}</span>`;
             })()}
           </div>
-          <div class="row-sync" id="sync-${c.row}"></div>
+          <div class="row-sync${syncCls}" id="sync-${c.row}">${esc(syncMsg)}</div>
         </div>
       </section>`;
     }).join("");
@@ -707,9 +1108,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (actualEl) c.actual = actualEl.value;
     if (defectEl) c.defectId = defectEl.value;
 
+    c._syncState = "";
+    c._syncMsg = "در حال ذخیره در شیت...";
     const syncEl = document.getElementById(`sync-${row}`);
     if (syncEl) {
-      syncEl.textContent = "در حال ذخیره در شیت...";
+      syncEl.textContent = c._syncMsg;
       syncEl.className = "row-sync";
     }
     setGlobalSync(`در حال ثبت ${c.id}...`);
@@ -728,17 +1131,117 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "خطا در ذخیره");
+      failedRows.delete(row);
+      updateRetryBar();
+      c._syncState = "ok";
+      c._syncMsg = "در شیت ذخیره شد ✓";
       if (syncEl) {
-        syncEl.textContent = "در شیت ذخیره شد ✓";
+        syncEl.textContent = c._syncMsg;
         syncEl.className = "row-sync ok";
       }
       setGlobalSync(`${c.id} در شیت ذخیره شد ✓`, "ok");
+      return true;
     } catch (e) {
+      const errText = "خطا در ذخیره روی گوگل شیت: " + (e.message || "عدم دسترسی به اینترنت");
+      failedRows.set(row, errText);
+      updateRetryBar();
+      c._syncState = "err";
+      c._syncMsg = errText;
       if (syncEl) {
-        syncEl.textContent = "خطا: " + e.message;
+        syncEl.textContent = errText;
         syncEl.className = "row-sync err";
       }
       setGlobalSync("خطا در ذخیره: " + e.message, "err");
+      return false;
+    }
+  }
+
+  async function retryFailed() {
+    if (!failedRows.size && !testerSaveFailed) return;
+    const rows = Array.from(failedRows.keys());
+    const total = rows.length + (testerSaveFailed ? 1 : 0);
+    setGlobalSync(`در حال ارسال مجدد ${total} مورد...`);
+    let okCount = 0;
+    if (testerSaveFailed) {
+      const ok = await saveTester(document.getElementById("testerSelect").value);
+      if (ok) okCount++;
+    }
+    for (const row of rows) {
+      const ok = await saveRow(row);
+      if (ok) okCount++;
+    }
+    const remaining = failedRows.size + (testerSaveFailed ? 1 : 0);
+    if (remaining === 0) {
+      setGlobalSync(`همه موارد (${okCount}) با موفقیت در شیت ذخیره شدند ✓`, "ok");
+    } else {
+      setGlobalSync(`${okCount} مورد ذخیره شد، ${remaining} مورد همچنان ناموفق است`, "err");
+    }
+  }
+
+  function openAddModal() {
+    if (!currentSheetId) {
+      alert("لطفاً ابتدا یک شیت را بارگذاری کنید.");
+      return;
+    }
+    document.getElementById("addModalErr").textContent = "";
+    document.getElementById("addTitle").value = "";
+    document.getElementById("addPriority").value = "Medium";
+    document.getElementById("addScenario").value = "TS_MANUAL";
+    document.getElementById("addRef").value = "";
+    document.getElementById("addSteps").value = "";
+    document.getElementById("addExpected").value = "";
+    document.getElementById("addModal").classList.add("open");
+    document.getElementById("addTitle").focus();
+  }
+
+  function closeAddModal() {
+    document.getElementById("addModal").classList.remove("open");
+  }
+
+  async function submitManualCase() {
+    const title = document.getElementById("addTitle").value.trim();
+    const priority = document.getElementById("addPriority").value;
+    const scenarioId = document.getElementById("addScenario").value.trim() || "TS_MANUAL";
+    const ref = document.getElementById("addRef").value.trim();
+    const steps = document.getElementById("addSteps").value.trim();
+    const expected = document.getElementById("addExpected").value.trim();
+    const errEl = document.getElementById("addModalErr");
+    const btn = document.getElementById("addSubmitBtn");
+
+    if (!title || !steps || !expected) {
+      errEl.textContent = "لطفاً عنوان، مراحل اجرا و نتیجه مورد انتظار را وارد کنید.";
+      return;
+    }
+
+    btn.disabled = true;
+    errEl.textContent = "";
+    setGlobalSync("در حال ثبت تست‌کیس جدید در شیت...");
+    try {
+      const res = await fetch("/api/add-case", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sheetId: currentSheetId,
+          title,
+          priority,
+          scenarioId,
+          ref,
+          steps,
+          expected,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "خطا در ثبت تست‌کیس");
+      allCases.push(data.case);
+      updateStats();
+      render();
+      closeAddModal();
+      setGlobalSync(`${data.case.id} به شیت اضافه شد ✓`, "ok");
+    } catch (e) {
+      errEl.textContent = "خطا: " + e.message;
+      setGlobalSync("خطا در افزودن تست‌کیس: " + e.message, "err");
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -761,7 +1264,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         c.status = "Not Run";
         c.actual = "";
         c.defectId = "";
+        c._syncState = "";
+        c._syncMsg = "";
       }
+      failedRows.clear();
+      updateRetryBar();
       updateStats();
       render();
       setGlobalSync("تمام تست‌کیس‌ها ریست و در شیت ذخیره شدند ✓", "ok");
@@ -818,6 +1325,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </table>` : "";
 
     const title = document.getElementById("sheetTitle").textContent || currentSheetId;
+    const tester = document.getElementById("testerSelect").value;
     const now = new Date().toLocaleString("fa-IR");
 
     document.getElementById("printReport").innerHTML = `
@@ -827,6 +1335,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div style="font-size:11px;color:#475569;">خلاصه روند اجرا و جزئیات تست‌کیس‌ها</div>
         </div>
         <div class="pr-meta">
+          ${tester ? `<div>تست‌گیرنده: <b>${esc(tester)}</b></div>` : ""}
           <div>تاریخ گزارش: ${esc(now)}</div>
           <div>Sheet ID: ${esc(currentSheetId)}</div>
         </div>
@@ -918,7 +1427,7 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs(parsed.query)
             sheet_id = extract_sheet_id((qs.get("id") or [""])[0])
             if not sheet_id:
-                self._send_json(HTTPStatus.OK, {"sheetId": "", "title": "شیت انتخاب نشده", "userStoryUrl": "", "cases": []})
+                self._send_json(HTTPStatus.OK, {"sheetId": "", "title": "شیت انتخاب نشده", "userStoryUrl": "", "tester": "", "cases": []})
                 return
             try:
                 data = load_sheet(sheet_id)
@@ -938,6 +1447,29 @@ class Handler(BaseHTTPRequestHandler):
                 total_rows = int(body.get("totalRows", 0))
                 reset_all_cases(sheet_id, total_rows)
                 self._send_json(HTTPStatus.OK, {"ok": True})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if self.path == "/api/set-tester":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                sheet_id = extract_sheet_id(body.get("sheetId", ""))
+                tester = str(body.get("tester", "")).strip()
+                set_tester(sheet_id, tester)
+                self._send_json(HTTPStatus.OK, {"ok": True, "tester": tester})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if self.path == "/api/add-case":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                sheet_id = extract_sheet_id(body.get("sheetId", ""))
+                new_case = add_case(sheet_id, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "case": new_case})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
