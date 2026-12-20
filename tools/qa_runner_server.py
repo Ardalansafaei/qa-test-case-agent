@@ -29,8 +29,25 @@ def _load_dotenv_defaults() -> dict[str, str]:
 
 _DOTENV = _load_dotenv_defaults()
 DEFAULT_SHEET_ID = os.environ.get("QA_DEFAULT_SHEET_ID") or _DOTENV.get("QA_DEFAULT_SHEET_ID", "")
+GITLAB_URL = (os.environ.get("GITLAB_URL") or _DOTENV.get("GITLAB_URL", "")).strip().rstrip("/")
+GITLAB_TASKS_PROJECT = (
+    os.environ.get("GITLAB_TASKS_PROJECT")
+    or _DOTENV.get("GITLAB_TASKS_PROJECT")
+    or "superuni/development/tasks/kouleh"
+).strip().strip("/")
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("QA_RUNNER_PORT") or _DOTENV.get("QA_RUNNER_PORT") or "8791")
+
+
+def get_gitlab_new_issue_url(user_story_url: str = "") -> str:
+    base = GITLAB_URL
+    if not base and user_story_url.startswith(("http://", "https://")):
+        p = urlparse(user_story_url)
+        if p.scheme and p.netloc:
+            base = f"{p.scheme}://{p.netloc}"
+    if not base or not GITLAB_TASKS_PROJECT:
+        return ""
+    return f"{base}/{GITLAB_TASKS_PROJECT}/-/issues/new"
 
 
 def extract_sheet_id(raw: str) -> str:
@@ -66,12 +83,18 @@ def format_issue_for_sheet(raw: str) -> str:
     raw = (raw or "").strip()
     if not raw:
         return ""
-    if raw.startswith(("http://", "https://")):
-        m = re.search(r"(?:/issues/|/work_items/|/)(\d+)(?:[/?#].*)?$", raw)
-        label = f"#{m.group(1)}" if m else "لینک ایشو"
-        safe_url = raw.replace('"', "%22")
-        return f'=HYPERLINK("{safe_url}", "{label}")'
-    return raw
+    items = [p.strip() for p in re.split(r"[\r\n,]+", raw) if p.strip()]
+    if not items:
+        return ""
+    if len(items) == 1:
+        item = items[0]
+        if item.startswith(("http://", "https://")):
+            m = re.search(r"(?:/issues/|/work_items/|/)(\d+)(?:[/?#].*)?$", item)
+            label = f"#{m.group(1)}" if m else "لینک ایشو"
+            safe_url = item.replace('"', "%22")
+            return f'=HYPERLINK("{safe_url}", "{label}")'
+        return item
+    return "\n".join(items)
 
 
 def format_ref_for_sheet(raw: str) -> str:
@@ -180,7 +203,14 @@ def load_sheet(sheet_id: str) -> dict:
                 "notes": cell(16),
             }
         )
-    return {"sheetId": sheet_id, "title": title, "userStoryUrl": user_story_url, "tester": tester, "cases": cases}
+    return {
+        "sheetId": sheet_id,
+        "title": title,
+        "userStoryUrl": user_story_url,
+        "gitlabNewIssueUrl": get_gitlab_new_issue_url(user_story_url),
+        "tester": tester,
+        "cases": cases,
+    }
 
 
 def set_tester(sheet_id: str, tester: str) -> None:
@@ -302,6 +332,65 @@ def reset_all_cases(sheet_id: str, total_rows: int) -> None:
         }
     ]
     _gsheets_batch(sheet_id, payload, "Failed to reset Google Sheet")
+
+
+def edit_case(sheet_id: str, row: int, data: dict) -> dict:
+    if not sheet_id:
+        raise ValueError("شناسه شیت مشخص نیست")
+    if row < 2:
+        raise ValueError("شماره ردیف نامعتبر است")
+    title = str(data.get("title", "")).strip()
+    steps = str(data.get("steps", "")).strip()
+    expected = str(data.get("expected", "")).strip()
+    if not title or not steps or not expected:
+        raise ValueError("عنوان، مراحل اجرا و نتیجه مورد انتظار الزامی است")
+
+    priority = str(data.get("priority", "Medium")).strip() or "Medium"
+    scenario_id = str(data.get("scenarioId", "")).strip()
+    ref_raw = str(data.get("ref", "")).strip()
+    sheet_ref = format_ref_for_sheet(ref_raw)
+
+    payload = [
+        {
+            "op": "write",
+            "range": f"'Test Cases'!A{row}:A{row}",
+            "data": [[scenario_id]],
+        },
+        {
+            "op": "write",
+            "range": f"'Test Cases'!F{row}:H{row}",
+            "data": [[title, priority, sheet_ref]],
+        },
+        {
+            "op": "write",
+            "range": f"'Test Cases'!K{row}:L{row}",
+            "data": [[steps, expected]],
+        },
+    ]
+    _gsheets_batch(sheet_id, payload, "Failed to edit test case in Google Sheet")
+    ref_label, ref_url = parse_ref_cell(sheet_ref)
+    return {
+        "row": row,
+        "scenarioId": scenario_id,
+        "title": title,
+        "priority": priority,
+        "refLabel": ref_label,
+        "refUrl": ref_url,
+        "steps": steps,
+        "expected": expected,
+    }
+
+
+def delete_case(sheet_id: str, row: int) -> None:
+    if not sheet_id:
+        raise ValueError("شناسه شیت مشخص نیست")
+    if row < 2:
+        raise ValueError("شماره ردیف نامعتبر است")
+    code, out, err = run_gsheets(
+        ["mutate", "delete-rows", sheet_id, "--range", f"'Test Cases'!{row}:{row}"]
+    )
+    if code != 0:
+        raise RuntimeError(err.strip() or out.strip() or "Failed to delete row from Google Sheet")
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -471,7 +560,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .tc-title { font-weight: 600; font-size: 14px; }
   .tc-prio {
-    margin-right: auto;
     font-size: 11px;
     font-weight: 700;
     color: var(--muted);
@@ -479,6 +567,42 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border: 1px solid var(--border);
     border-radius: 999px;
   }
+  .tc-header-actions {
+    margin-right: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .icon-btn {
+    background: rgba(15, 23, 42, 0.5);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-family: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    transition: 0.15s ease;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--accent); }
+  .icon-btn.del:hover { color: #fecaca; border-color: var(--fail); background: rgba(239, 68, 68, 0.16); }
+  .create-issue-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(249, 115, 22, 0.45);
+    background: rgba(249, 115, 22, 0.14);
+    color: #fdba74;
+    font-size: 11px;
+    font-weight: 700;
+    text-decoration: none;
+    cursor: pointer;
+    transition: 0.15s ease;
+  }
+  .create-issue-btn:hover { background: rgba(249, 115, 22, 0.28); color: #ffedd5; }
   .tc-prio.prio-critical { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }
   .tc-prio.prio-high { background: rgba(249, 115, 22, 0.18); border-color: rgba(249, 115, 22, 0.55); color: #fdba74; }
   .tc-prio.prio-medium { background: rgba(234, 179, 8, 0.16); border-color: rgba(234, 179, 8, 0.5); color: #fde047; }
@@ -670,7 +794,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     direction: ltr;
     text-align: left;
   }
+  .issue-list { display: flex; flex-direction: column; gap: 5px; }
   .issue-wrap { display: flex; gap: 6px; align-items: center; }
+  .add-issue-link {
+    align-self: flex-start;
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    text-decoration: underline;
+  }
+  .add-issue-link:hover { color: #7dd3fc; }
   .issue-badge {
     flex-shrink: 0;
     padding: 4px 8px;
@@ -775,7 +912,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div id="addModal" class="modal-backdrop" onclick="if(event.target===this)closeAddModal()">
     <div class="modal-card">
       <div class="modal-header">
-        <span>➕ افزودن تست‌کیس دستی</span>
+        <span id="modalTitle">➕ افزودن تست‌کیس دستی</span>
         <button class="btn" style="padding:3px 9px;" onclick="closeAddModal()">✕</button>
       </div>
       <div class="form-grid">
@@ -823,6 +960,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let activeFilter = "ALL";
   const failedRows = new Map();
   let testerSaveFailed = false;
+  let gitlabNewIssueUrl = "";
+  let currentUserStoryUrl = "";
 
   function testerStorageKey() {
     return "qa_tester_" + (currentSheetId || "default");
@@ -907,6 +1046,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "خطا در خواندن شیت");
       currentSheetId = data.sheetId;
+      gitlabNewIssueUrl = data.gitlabNewIssueUrl || "";
+      currentUserStoryUrl = data.userStoryUrl || "";
       allCases = data.cases || [];
       failedRows.clear();
       testerSaveFailed = false;
@@ -1003,6 +1144,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
     return { url: "", label: m ? `#${m[1]}` : val };
   }
 
+  function getIssueItems(c) {
+    if (Array.isArray(c._issueInputs)) return c._issueInputs;
+    const parts = (c.defectId || "").split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
+    return parts.length ? parts : [""];
+  }
+
+  function parseIssuesList(raw) {
+    return (raw || "")
+      .split(/[\r\n,]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+      .map(parseIssueInfo)
+      .filter(info => info.label);
+  }
+
   function render() {
     const q = (document.getElementById("searchInput").value || "").trim().toLowerCase();
     const list = document.getElementById("list");
@@ -1033,7 +1189,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="tc-header">
           <span class="tc-id">${esc(c.id)}</span>
           <span class="tc-title">${esc(c.title)}</span>
-          <span class="tc-prio ${pCls}">${esc(c.priority || "Medium")}</span>
+          <div class="tc-header-actions">
+            <span class="tc-prio ${pCls}">${esc(c.priority || "Medium")}</span>
+            <button class="icon-btn" onclick="openEditModal(${c.row})" title="ویرایش تست‌کیس">✏️ ویرایش</button>
+            <button class="icon-btn del" onclick="deleteCase(${c.row})" title="حذف تست‌کیس">🗑️ حذف</button>
+          </div>
         </div>
         ${refsHtml}
         <div>
@@ -1060,20 +1220,42 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span class="mini-link ${c.status === 'Not Run' ? 'active' : ''}" onclick="setStatus(${c.row}, 'Not Run')">ریست (Not Run)</span>
           </div>
           <textarea class="actual-input" id="actual-${c.row}" placeholder="نتیجه واقعی / یادداشت (اختیاری)..." onchange="saveRow(${c.row})">${esc(c.actual)}</textarea>
-          <div class="issue-wrap">
-            <input class="defect-input" type="text" id="defect-${c.row}" value="${esc(c.defectId)}" placeholder="لینک ایشو گیت‌لب (کپی/پیست)..." onchange="onIssueChange(${c.row})" />
-            ${(() => {
-              const info = parseIssueInfo(c.defectId);
-              if (!info.label) return "";
-              return info.url
-                ? `<a class="issue-badge" href="${esc(info.url)}" target="_blank" rel="noopener">${esc(info.label)} ↗</a>`
-                : `<span class="issue-badge">${esc(info.label)}</span>`;
-            })()}
+          <div class="issue-list">
+            ${getIssueItems(c).map((item, idx, arr) => {
+              const info = parseIssueInfo(item);
+              const badge = info.label
+                ? (info.url
+                    ? `<a class="issue-badge" href="${esc(info.url)}" target="_blank" rel="noopener">${esc(info.label)} ↗</a>`
+                    : `<span class="issue-badge">${esc(info.label)}</span>`)
+                : "";
+              const rmBtn = arr.length > 1
+                ? `<button class="icon-btn del" type="button" onclick="removeIssueRow(${c.row}, ${idx})" title="حذف این لینک">✕</button>`
+                : "";
+              return `<div class="issue-wrap">
+                <input class="defect-input" type="text" id="defect-${c.row}-${idx}" value="${esc(item)}" placeholder="لینک ایشو گیت‌لب (کپی/پیست)..." onchange="onIssueListChange(${c.row}, ${idx}, this.value)" />
+                ${badge}
+                ${rmBtn}
+              </div>`;
+            }).join("")}
+            <button class="add-issue-link" type="button" onclick="addIssueRow(${c.row})">+ افزودن لینک ایشو دیگر</button>
           </div>
+          ${gitlabNewIssueUrl ? `<a class="create-issue-btn" href="${esc(buildNewIssueUrl(c))}" target="_blank" rel="noopener" onclick="openNewIssue(event, ${c.row})">🐛 ثبت ایشو در گیت‌لب ↗</a>` : ""}
           <div class="row-sync${syncCls}" id="sync-${c.row}">${esc(syncMsg)}</div>
         </div>
       </section>`;
     }).join("");
+  }
+
+  function buildNewIssueUrl(c) {
+    if (!gitlabNewIssueUrl) return "#";
+    return `${gitlabNewIssueUrl}?issuable_template=QA_react_issue`;
+  }
+
+  function openNewIssue(event, row) {
+    const c = allCases.find(x => x.row === row);
+    if (!c || !gitlabNewIssueUrl) return;
+    event.preventDefault();
+    window.open(buildNewIssueUrl(c), "_blank", "noopener");
   }
 
   function toggleStatus(row, target) {
@@ -1092,21 +1274,53 @@ HTML_PAGE = r"""<!DOCTYPE html>
     saveRow(row);
   }
 
-  function onIssueChange(row) {
+  function onIssueListChange(row, idx, val) {
     const c = allCases.find(x => x.row === row);
-    const el = document.getElementById(`defect-${row}`);
-    if (c && el) c.defectId = el.value.trim();
+    if (!c) return;
+    const items = [...getIssueItems(c)];
+    items[idx] = (val || "").trim();
+    const cleaned = items.filter(Boolean);
+    c._issueInputs = cleaned.length ? cleaned : [""];
+    c.defectId = cleaned.join("\n");
     render();
     saveRow(row);
+  }
+
+  function addIssueRow(row) {
+    const c = allCases.find(x => x.row === row);
+    if (!c) return;
+    const items = [...getIssueItems(c)];
+    items.push("");
+    c._issueInputs = items;
+    render();
+    const newInput = document.getElementById(`defect-${row}-${items.length - 1}`);
+    if (newInput) newInput.focus();
+  }
+
+  function removeIssueRow(row, idx) {
+    const c = allCases.find(x => x.row === row);
+    if (!c) return;
+    const items = [...getIssueItems(c)];
+    items.splice(idx, 1);
+    const cleaned = items.filter(Boolean);
+    c._issueInputs = cleaned.length ? cleaned : [""];
+    const nextDefect = cleaned.join("\n");
+    const changed = nextDefect !== (c.defectId || "");
+    c.defectId = nextDefect;
+    render();
+    if (changed) saveRow(row);
   }
 
   async function saveRow(row) {
     const c = allCases.find(x => x.row === row);
     if (!c) return;
     const actualEl = document.getElementById(`actual-${row}`);
-    const defectEl = document.getElementById(`defect-${row}`);
     if (actualEl) c.actual = actualEl.value;
-    if (defectEl) c.defectId = defectEl.value;
+    const inputs = document.querySelectorAll(`[id^="defect-${row}-"]`);
+    if (inputs.length) {
+      const vals = Array.from(inputs).map(el => el.value.trim()).filter(Boolean);
+      c.defectId = vals.join("\n");
+    }
 
     c._syncState = "";
     c._syncMsg = "در حال ذخیره در شیت...";
@@ -1178,11 +1392,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
   }
 
+  let editingRow = null;
+
   function openAddModal() {
     if (!currentSheetId) {
       alert("لطفاً ابتدا یک شیت را بارگذاری کنید.");
       return;
     }
+    editingRow = null;
+    document.getElementById("modalTitle").textContent = "➕ افزودن تست‌کیس دستی";
+    document.getElementById("addSubmitBtn").textContent = "ثبت در شیت";
     document.getElementById("addModalErr").textContent = "";
     document.getElementById("addTitle").value = "";
     document.getElementById("addPriority").value = "Medium";
@@ -1194,14 +1413,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("addTitle").focus();
   }
 
+  function openEditModal(row) {
+    const c = allCases.find(x => x.row === row);
+    if (!c) return;
+    editingRow = row;
+    document.getElementById("modalTitle").textContent = `✏️ ویرایش تست‌کیس (${c.id})`;
+    document.getElementById("addSubmitBtn").textContent = "ذخیره تغییرات";
+    document.getElementById("addModalErr").textContent = "";
+    document.getElementById("addTitle").value = c.title || "";
+    document.getElementById("addPriority").value = c.priority || "Medium";
+    document.getElementById("addScenario").value = c.scenarioId || "";
+    document.getElementById("addRef").value = c.refUrl || c.refLabel || "";
+    document.getElementById("addSteps").value = c.steps || "";
+    document.getElementById("addExpected").value = c.expected || "";
+    document.getElementById("addModal").classList.add("open");
+    document.getElementById("addTitle").focus();
+  }
+
   function closeAddModal() {
+    editingRow = null;
     document.getElementById("addModal").classList.remove("open");
   }
 
   async function submitManualCase() {
     const title = document.getElementById("addTitle").value.trim();
     const priority = document.getElementById("addPriority").value;
-    const scenarioId = document.getElementById("addScenario").value.trim() || "TS_MANUAL";
+    const scenarioId = document.getElementById("addScenario").value.trim() || (editingRow ? "" : "TS_MANUAL");
     const ref = document.getElementById("addRef").value.trim();
     const steps = document.getElementById("addSteps").value.trim();
     const expected = document.getElementById("addExpected").value.trim();
@@ -1215,33 +1452,83 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     btn.disabled = true;
     errEl.textContent = "";
-    setGlobalSync("در حال ثبت تست‌کیس جدید در شیت...");
+    const isEdit = editingRow !== null;
+    setGlobalSync(isEdit ? "در حال ذخیره تغییرات تست‌کیس..." : "در حال ثبت تست‌کیس جدید در شیت...");
     try {
-      const res = await fetch("/api/add-case", {
+      const endpoint = isEdit ? "/api/edit-case" : "/api/add-case";
+      const payload = isEdit
+        ? { sheetId: currentSheetId, row: editingRow, title, priority, scenarioId, ref, steps, expected }
+        : { sheetId: currentSheetId, title, priority, scenarioId, ref, steps, expected };
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sheetId: currentSheetId,
-          title,
-          priority,
-          scenarioId,
-          ref,
-          steps,
-          expected,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "خطا در ثبت تست‌کیس");
-      allCases.push(data.case);
-      updateStats();
-      render();
-      closeAddModal();
-      setGlobalSync(`${data.case.id} به شیت اضافه شد ✓`, "ok");
+      if (isEdit) {
+        const target = allCases.find(x => x.row === editingRow);
+        if (target) {
+          target.title = data.case.title;
+          target.priority = data.case.priority;
+          target.scenarioId = data.case.scenarioId;
+          target.refLabel = data.case.refLabel;
+          target.refUrl = data.case.refUrl;
+          target.steps = data.case.steps;
+          target.expected = data.case.expected;
+        }
+        render();
+        closeAddModal();
+        setGlobalSync(`${target ? target.id : "تست‌کیس"} ویرایش و در شیت ذخیره شد ✓`, "ok");
+      } else {
+        allCases.push(data.case);
+        updateStats();
+        render();
+        closeAddModal();
+        setGlobalSync(`${data.case.id} به شیت اضافه شد ✓`, "ok");
+      }
     } catch (e) {
       errEl.textContent = "خطا: " + e.message;
-      setGlobalSync("خطا در افزودن تست‌کیس: " + e.message, "err");
+      setGlobalSync("خطا در ذخیره تست‌کیس: " + e.message, "err");
     } finally {
       btn.disabled = false;
+    }
+  }
+
+  async function deleteCase(row) {
+    const c = allCases.find(x => x.row === row);
+    if (!c) return;
+    const ok = confirm(`آیا مطمئن هستید که می‌خواهید تست‌کیس «${c.id} — ${c.title}» را حذف کنید؟\nاین ردیف به‌طور کامل از Google Sheet نیز حذف می‌شود.`);
+    if (!ok) return;
+
+    setGlobalSync(`در حال حذف ${c.id} از شیت...`);
+    try {
+      const res = await fetch("/api/delete-case", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sheetId: currentSheetId, row }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "خطا در حذف تست‌کیس");
+
+      allCases = allCases.filter(x => x.row !== row);
+      for (const item of allCases) {
+        if (item.row > row) item.row -= 1;
+      }
+      const shifted = new Map();
+      for (const [k, v] of failedRows.entries()) {
+        if (k < row) shifted.set(k, v);
+        else if (k > row) shifted.set(k - 1, v);
+      }
+      failedRows.clear();
+      for (const [k, v] of shifted.entries()) failedRows.set(k, v);
+      updateRetryBar();
+      updateStats();
+      render();
+      setGlobalSync(`${c.id} از شیت حذف شد ✓`, "ok");
+    } catch (e) {
+      setGlobalSync("خطا در حذف تست‌کیس: " + e.message, "err");
+      alert("خطا در حذف تست‌کیس: " + e.message);
     }
   }
 
@@ -1264,6 +1551,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         c.status = "Not Run";
         c.actual = "";
         c.defectId = "";
+        c._issueInputs = undefined;
         c._syncState = "";
         c._syncMsg = "";
       }
@@ -1309,9 +1597,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <thead><tr><th style="width:90px">شناسه</th><th>عنوان</th><th style="width:70px">وضعیت</th><th>نتیجه واقعی</th><th style="width:85px">شماره ایشو</th></tr></thead>
         <tbody>
           ${issues.map(c => {
-            const info = parseIssueInfo(c.defectId);
-            const issueCell = info.label
-              ? (info.url ? `<a href="${esc(info.url)}" style="color:#991b1b;font-weight:700;text-decoration:none;">${esc(info.label)}</a>` : `<b>${esc(info.label)}</b>`)
+            const list = parseIssuesList(c.defectId);
+            const issueCell = list.length
+              ? list.map(info => info.url ? `<a href="${esc(info.url)}" style="color:#991b1b;font-weight:700;text-decoration:none;display:inline-block;margin-left:4px;">${esc(info.label)}</a>` : `<b>${esc(info.label)}</b>`).join(" ")
               : "-";
             return `<tr>
               <td><b>${esc(c.id)}</b></td>
@@ -1379,8 +1667,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           ${allCases.map(c => {
             const st = c.status || "Not Run";
             const badgeCls = st === "Not Run" ? "NotRun" : st;
-            const info = parseIssueInfo(c.defectId);
-            const note = [c.actual, info.label ? `ایشو: ${info.label}` : ""].filter(Boolean).join("\n");
+            const list = parseIssuesList(c.defectId);
+            const note = [c.actual, list.length ? `ایشو: ${list.map(i => i.label).join(", ")}` : ""].filter(Boolean).join("\n");
             return `<tr>
               <td><b>${esc(c.id)}</b><div style="font-size:9px;color:#64748b">${esc(c.priority)}</div></td>
               <td class="pr-pre">${esc(c.steps)}</td>
@@ -1427,7 +1715,7 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs(parsed.query)
             sheet_id = extract_sheet_id((qs.get("id") or [""])[0])
             if not sheet_id:
-                self._send_json(HTTPStatus.OK, {"sheetId": "", "title": "شیت انتخاب نشده", "userStoryUrl": "", "tester": "", "cases": []})
+                self._send_json(HTTPStatus.OK, {"sheetId": "", "title": "شیت انتخاب نشده", "userStoryUrl": "", "gitlabNewIssueUrl": get_gitlab_new_issue_url(), "tester": "", "cases": []})
                 return
             try:
                 data = load_sheet(sheet_id)
@@ -1470,6 +1758,30 @@ class Handler(BaseHTTPRequestHandler):
                 sheet_id = extract_sheet_id(body.get("sheetId", ""))
                 new_case = add_case(sheet_id, body)
                 self._send_json(HTTPStatus.OK, {"ok": True, "case": new_case})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if self.path == "/api/edit-case":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                sheet_id = extract_sheet_id(body.get("sheetId", ""))
+                row = int(body["row"])
+                updated = edit_case(sheet_id, row, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "case": updated})
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if self.path == "/api/delete-case":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                sheet_id = extract_sheet_id(body.get("sheetId", ""))
+                row = int(body["row"])
+                delete_case(sheet_id, row)
+                self._send_json(HTTPStatus.OK, {"ok": True})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
